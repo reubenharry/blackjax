@@ -212,8 +212,11 @@ def make_step_size_search(
             next_state, _ = kernel(params.inverse_mass_matrix)(
                 rng_key=step_key, state=state, L=params.L, step_size=step_size
             )
-            finite = jnp.isfinite(next_state.logdensity) & jnp.all(
-                jnp.isfinite(ravel_pytree(next_state.position)[0])
+            finite = (
+                jnp.isfinite(next_state.logdensity)
+                & jnp.all(jnp.isfinite(ravel_pytree(next_state.position)[0]))
+                & jnp.all(jnp.isfinite(ravel_pytree(next_state.momentum)[0]))
+                & jnp.all(jnp.isfinite(ravel_pytree(next_state.logdensity_grad)[0]))
             )
             improved = finite & (next_state.logdensity > state.logdensity)
             state = jax.tree_util.tree_map(
@@ -277,6 +280,7 @@ def make_L_step_size_adaptation(
         xi = (
             jnp.square(energy_change) / (dim * desired_energy_var)
         ) + 1e-8  # 1e-8 is added to avoid divergences in log xi
+        xi = jnp.minimum(xi, 1e30)  # an overflowing xi would poison the running averages with nan
         weight = jnp.exp(
             -0.5 * jnp.square(jnp.log(xi) / (6.0 * trust_in_estimate))
         )  # the weight reduces the impact of stepsizes which are much larger on much smaller than the desired one.
