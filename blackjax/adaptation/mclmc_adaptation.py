@@ -291,6 +291,9 @@ def make_L_step_size_adaptation(
         step_size = (step_size < step_size_max) * step_size + (
             step_size > step_size_max
         ) * step_size_max  # if the proposed stepsize is above the stepsize where we have seen divergences
+        step_size = jnp.where(
+            jnp.isfinite(step_size) & (step_size > 0), step_size, 0.5 * params.step_size
+        )  # guard against under/overflow after huge energy errors
         params_new = params._replace(step_size=step_size)
 
         adaptive_state = (time, x_average, step_size_max)
@@ -356,6 +359,8 @@ def make_L_step_size_adaptation(
         if num_steps2 > 1:
             x_average, x_squared_average, g_squared_average = average
             variances = x_squared_average - jnp.square(x_average)
+            usable = jnp.isfinite(variances) & (variances > 0)
+            variances = jnp.where(usable, variances, inverse_mass_matrix)  # keep the previous scale
             L = jnp.sqrt(jnp.sum(variances))
 
             if diagonal_preconditioning:
