@@ -77,6 +77,17 @@ class MCLMCAdaptationTest(absltest.TestCase):
         )
         np.testing.assert_allclose(custom.L, 2.0 * default.L, rtol=1e-5)  # same seed, only L scaled
 
+    def test_initial_values(self):
+        position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
+        init = default_adaptation_params._replace(
+            step_size_init=0.5, L_init=3.0, inverse_mass_matrix_init=SCALES**2,
+            initial_step_size_search=False,
+        )
+        _, params, _ = tune(position, adaptation_params=init)
+        self.assertTrue(jnp.isfinite(params.step_size) and params.step_size > 0)
+        _, same, _ = tune(position, adaptation_params=init)
+        np.testing.assert_allclose(params.step_size, same.step_size)
+
     def test_burn_in_budget(self):
         position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
         for burn_in in (300, 1000):

@@ -13,7 +13,7 @@
 # limitations under the License.
 """Algorithms to adapt the MCLMC kernel parameters, namely step size and L."""
 
-from typing import NamedTuple
+from typing import Any, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
@@ -70,6 +70,9 @@ class AdaptationParams(NamedTuple):
     fail_level
         The search stops once the running failure rate exceeds this (the chain reached the
         typical set) and ``min_steps`` are done.
+    step_size_init, L_init, inverse_mass_matrix_init
+        Starting values of the tuning. ``None`` means ``0.25 * sqrt(dim)``, ``sqrt(dim)`` and
+        the identity. L and the mass matrix are overwritten by the second tuning stage.
     """
 
     frac_tune1: float = 0.1
@@ -85,6 +88,9 @@ class AdaptationParams(NamedTuple):
     shrink: float = 0.5
     decay: float = 0.7
     fail_level: float = 0.45
+    step_size_init: Optional[float] = None
+    L_init: Optional[float] = None
+    inverse_mass_matrix_init: Optional[Any] = None
 
 
 default_adaptation_params = AdaptationParams()
@@ -151,15 +157,17 @@ def mclmc_find_L_and_step_size(
         )
     """
     dim = pytree_size(state.position)
+    ap = adaptation_params
     params = MCLMCAdaptationState(
-        jnp.sqrt(dim), jnp.sqrt(dim) * 0.25, inverse_mass_matrix=jnp.ones((dim,))
+        jnp.sqrt(dim) if ap.L_init is None else ap.L_init,
+        0.25 * jnp.sqrt(dim) if ap.step_size_init is None else ap.step_size_init,
+        jnp.ones((dim,)) if ap.inverse_mass_matrix_init is None else ap.inverse_mass_matrix_init,
     )
 
     tune_key, search_key = jax.random.split(rng_key)
     total_num_tuning_integrator_steps = 0
     if num_burn_in_steps is None:
         num_burn_in_steps = num_steps
-    ap = adaptation_params
 
     if ap.initial_step_size_search:
         state, params, num_search_steps = make_step_size_search(mclmc_kernel, ap)(
