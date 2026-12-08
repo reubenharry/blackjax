@@ -82,6 +82,9 @@ class StepsizeAdaptationParams(NamedTuple):
         ``steps = ceil(num_adaptation_samples * fraction_of_adaptation * steps_per_sample)``.
     step_size_init
         Initial step size; ``None`` means ``0.25 * sqrt(dim)``.
+    max_energy_error
+        A step with a larger energy error is a divergence: it is reverted and the step size
+        is reduced (as for non-finite steps). 1000 is Stan's divergence threshold.
     """
 
     fraction_of_adaptation: float = 3.0 / 7.0
@@ -90,6 +93,7 @@ class StepsizeAdaptationParams(NamedTuple):
     num_effective_samples: int = 150
     steps_per_sample: float = 5.0
     step_size_init: Optional[float] = None
+    max_energy_error: float = 1000.0
 
 
 class LAdaptationParams(NamedTuple):
@@ -281,6 +285,7 @@ def make_L_step_size_adaptation(
     trust_in_estimate = stepsize_adaptation_params.trust_in_estimate
     steps_per_sample = stepsize_adaptation_params.steps_per_sample
     num_effective_samples = stepsize_adaptation_params.num_effective_samples
+    max_energy_error = stepsize_adaptation_params.max_energy_error
     decay_rate = (num_effective_samples - 1.0) / (num_effective_samples + 1.0)
     L_factor = L_adaptation_params.L_factor
     max_L_over_step_size = L_adaptation_params.max_L_over_step_size
@@ -312,6 +317,7 @@ def make_L_step_size_adaptation(
                 step_size_max,
                 info.energy_change,
                 nan_key,
+                max_energy_error,
             )
 
             # Warning: var = 0 if there were nans, but we will give it a very small weight
@@ -427,15 +433,21 @@ def fisher_inverse_mass_matrix(variances, grad_squared_average):
 
 
 def handle_nans(
-    previous_state, next_state, step_size, step_size_max, kinetic_change, key
+    previous_state,
+    next_state,
+    step_size,
+    step_size_max,
+    kinetic_change,
+    key,
+    max_energy_error=jnp.inf,
 ):
-    """if there are nans, let's reduce the stepsize, and not update the state. The
-    function returns the old state in this case."""
+    """if there are nans or a divergence (energy error above ``max_energy_error``), let's reduce
+    the stepsize, and not update the state. The function returns the old state in this case."""
 
     reduced_step_size = 0.8
     p, unravel_fn = ravel_pytree(next_state.position)
     q, unravel_fn = ravel_pytree(next_state.momentum)
-    nonans = jnp.logical_and(jnp.all(jnp.isfinite(p)), jnp.all(jnp.isfinite(q)))
+    nonans = jnp.all(jnp.isfinite(p)) & jnp.all(jnp.isfinite(q)) & ~(kinetic_change > max_energy_error)
     state, step_size, kinetic_change = jax.tree_util.tree_map(
         lambda new, old: jax.lax.select(nonans, jnp.nan_to_num(new), old),
         (next_state, step_size_max, kinetic_change),

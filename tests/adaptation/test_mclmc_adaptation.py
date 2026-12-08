@@ -124,6 +124,19 @@ class MCLMCAdaptationTest(absltest.TestCase):
         )
         self.assertTrue(jnp.isfinite(params.step_size) and params.step_size > 0)
 
+    def test_divergent_step_is_reverted_and_step_size_reduced(self):
+        previous = blackjax.mcmc.mclmc.init(jnp.zeros(6), logdensity_fn, jax.random.key(0))
+        moved = previous._replace(position=previous.position + 1.0)
+        key = jax.random.key(1)
+        handle = blackjax.adaptation.mclmc_adaptation.handle_nans
+        success, state, step_size_max, _ = handle(previous, moved, 2.0, jnp.inf, 1e6, key, 1000.0)
+        self.assertFalse(bool(success))
+        np.testing.assert_allclose(state.position, previous.position)
+        np.testing.assert_allclose(step_size_max, 1.6)
+        success, state, _, _ = handle(previous, moved, 2.0, jnp.inf, 1.0, key, 1000.0)
+        self.assertTrue(bool(success))
+        np.testing.assert_allclose(state.position, moved.position)
+
     def test_search_stops_early_in_typical_set_and_grows_far_away(self):
         params = blackjax.adaptation.mclmc_adaptation.MCLMCAdaptationState(
             jnp.sqrt(6.0), 0.01, jnp.ones(6)
