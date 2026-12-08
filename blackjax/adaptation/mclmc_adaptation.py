@@ -99,7 +99,6 @@ def mclmc_find_L_and_step_size(
     diagonal_preconditioning=True,
     num_burn_in_steps=None,
     adaptation_params=default_adaptation_params,
-    params=None,
 ):
     """
     Finds the optimal value of the parameters for the MCLMC algorithm.
@@ -126,8 +125,6 @@ def mclmc_find_L_and_step_size(
         third when preconditioning).
     adaptation_params
         An :class:`AdaptationParams`, e.g. ``default_adaptation_params._replace(L_factor=10.0)``.
-    params
-        Initial params to start tuning from (optional)
 
     Returns
     -------
@@ -154,10 +151,9 @@ def mclmc_find_L_and_step_size(
         )
     """
     dim = pytree_size(state.position)
-    if params is None:
-        params = MCLMCAdaptationState(
-            jnp.sqrt(dim), jnp.sqrt(dim) * 0.25, inverse_mass_matrix=jnp.ones((dim,))
-        )
+    params = MCLMCAdaptationState(
+        jnp.sqrt(dim), jnp.sqrt(dim) * 0.25, inverse_mass_matrix=jnp.ones((dim,))
+    )
 
     tune_key, search_key = jax.random.split(rng_key)
     total_num_tuning_integrator_steps = 0
