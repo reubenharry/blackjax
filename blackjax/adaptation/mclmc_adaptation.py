@@ -38,23 +38,68 @@ class MCLMCAdaptationState(NamedTuple):
     inverse_mass_matrix: float
 
 
+class AdaptationParams(NamedTuple):
+    """Settings of the MCLMC tuning; override with ``default_adaptation_params._replace(...)``.
+
+    frac_tune1
+        Relative length of the first stage (step size adaptation).
+    frac_tune2
+        Relative length of the second stage (mass matrix adaptation).
+    trust_in_estimate
+        The trust in the estimate of optimal stepsize.
+    num_effective_samples
+        Averaging window of the step size estimator.
+    fisher_mass_matrix
+        Diagonal inverse mass matrix is ``sqrt(var / E[g^2])`` (``var`` the position variance,
+        ``g`` the log-density gradient) if True, the position variance ``var`` if False.
+    L_factor
+        ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` with the position variances
+        ``var`` of the second tuning stage.
+    initial_step_size_search
+        Start with a bold-driver search: the step size is multiplied by ``grow`` after a
+        step that increased the log-density, and by ``shrink`` (the step is reverted) after
+        one that did not.
+    max_search_steps
+        Maximum number of steps of the initial step size search.
+    min_steps
+        The search does not stop before this many steps.
+    grow, shrink
+        Step size factors of the search after an improving / non-improving step.
+    decay
+        Smoothing of the running failure rate of the search.
+    fail_level
+        The search stops once the running failure rate exceeds this (the chain reached the
+        typical set) and ``min_steps`` are done.
+    """
+
+    frac_tune1: float = 0.1
+    frac_tune2: float = 0.1
+    trust_in_estimate: float = 1.5
+    num_effective_samples: int = 150
+    fisher_mass_matrix: bool = True
+    L_factor: float = 8.0
+    initial_step_size_search: bool = True
+    max_search_steps: int = 40
+    min_steps: int = 8
+    grow: float = 1.3
+    shrink: float = 0.5
+    decay: float = 0.7
+    fail_level: float = 0.45
+
+
+default_adaptation_params = AdaptationParams()
+
+
 def mclmc_find_L_and_step_size(
     mclmc_kernel,
     num_steps,
     state,
     rng_key,
-    frac_tune1=0.1,
-    frac_tune2=0.1,
     desired_energy_var=5e-4,
-    trust_in_estimate=1.5,
-    num_effective_samples=150,
     diagonal_preconditioning=True,
-    params=None,
     num_burn_in_steps=None,
-    initial_step_size_search=True,
-    max_search_steps=40,
-    fisher_mass_matrix=True,
-    L_factor=8.0,
+    adaptation_params=default_adaptation_params,
+    params=None,
 ):
     """
     Finds the optimal value of the parameters for the MCLMC algorithm.
@@ -69,39 +114,20 @@ def mclmc_find_L_and_step_size(
         The initial state of the MCMC algorithm.
     rng_key
         The random number generator key.
-    frac_tune1
-        Relative length of the first stage (step size adaptation).
-    frac_tune2
-        Relative length of the second stage (mass matrix adaptation).
-    desired_energy_va
+    desired_energy_var
         The desired energy variance for the MCMC algorithm.
-    trust_in_estimate
-        The trust in the estimate of optimal stepsize.
-    num_effective_samples
-        The number of effective samples for the MCMC algorithm.
     diagonal_preconditioning
         Whether to do diagonal preconditioning (i.e. a mass matrix)
-    params
-        Initial params to start tuning from (optional)
     num_burn_in_steps
         Maximum number of burn-in (tuning) steps, including the initial step size search.
         Defaults to ``num_steps``. The step size search reserves ``max_search_steps`` of it
         and returns the unused part; the remaining steps are split between the tuning
         stages in proportion to ``frac_tune1`` and ``frac_tune2`` (plus its readjustment
         third when preconditioning).
-    initial_step_size_search
-        Start with a bold-driver search: the step size grows by 1.3 after a step that
-        increased the log-density and halves (the step is reverted) after one that did
-        not. It stops early once increases become rare (the chain reached the typical
-        set) or after ``max_search_steps`` steps.
-    max_search_steps
-        Maximum number of steps of the initial step size search.
-    fisher_mass_matrix
-        Diagonal inverse mass matrix is ``sqrt(var / E[g^2])`` (``var`` the position variance,
-        ``g`` the log-density gradient) if True, the position variance ``var`` if False.
-    L_factor
-        ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` with the position variances
-        ``var`` of the second tuning stage.
+    adaptation_params
+        An :class:`AdaptationParams`, e.g. ``default_adaptation_params._replace(L_factor=10.0)``.
+    params
+        Initial params to start tuning from (optional)
 
     Returns
     -------
@@ -137,16 +163,17 @@ def mclmc_find_L_and_step_size(
     total_num_tuning_integrator_steps = 0
     if num_burn_in_steps is None:
         num_burn_in_steps = num_steps
+    ap = adaptation_params
 
-    if initial_step_size_search:
-        state, params, num_search_steps = make_step_size_search(
-            mclmc_kernel, max_search_steps
-        )(state, params, search_key)
+    if ap.initial_step_size_search:
+        state, params, num_search_steps = make_step_size_search(mclmc_kernel, ap)(
+            state, params, search_key
+        )
         total_num_tuning_integrator_steps += num_search_steps
 
     # split the remaining burn-in over the stages; ``num_steps`` below is the tuning budget
-    num_steps = num_burn_in_steps - (max_search_steps if initial_step_size_search else 0)
-    weights = [frac_tune1, frac_tune2 * (1 + diagonal_preconditioning / 3)]
+    num_steps = num_burn_in_steps - (ap.max_search_steps if ap.initial_step_size_search else 0)
+    weights = [ap.frac_tune1, ap.frac_tune2 * (1 + diagonal_preconditioning / 3)]
     frac_tune1 = weights[0] / sum(weights)
     frac_tune2 = weights[1] / sum(weights) / (1 + diagonal_preconditioning / 3)
     num_steps1, num_steps2 = round(num_steps * frac_tune1), round(
@@ -160,21 +187,19 @@ def mclmc_find_L_and_step_size(
         frac_tune1=frac_tune1,
         frac_tune2=frac_tune2,
         desired_energy_var=desired_energy_var,
-        trust_in_estimate=trust_in_estimate,
-        num_effective_samples=num_effective_samples,
         diagonal_preconditioning=diagonal_preconditioning,
-        fisher_mass_matrix=fisher_mass_matrix,
-        L_factor=L_factor,
+        adaptation_params=ap,
     )(state, params, num_steps, tune_key)
     total_num_tuning_integrator_steps += num_steps1 + num_steps2
 
     return state, params, total_num_tuning_integrator_steps
 
 
-def make_step_size_search(
-    kernel, max_steps, min_steps=8, grow=1.3, shrink=0.5, decay=0.7, fail_level=0.45
-):
+def make_step_size_search(kernel, adaptation_params=default_adaptation_params):
     """Bold-driver step size search, stopped once the log-density rarely increases."""
+    max_steps, min_steps = adaptation_params.max_search_steps, adaptation_params.min_steps
+    grow, shrink = adaptation_params.grow, adaptation_params.shrink
+    decay, fail_level = adaptation_params.decay, adaptation_params.fail_level
 
     def search(state, params, rng_key):
         def cond(carry):
@@ -215,14 +240,15 @@ def make_L_step_size_adaptation(
     frac_tune1,
     frac_tune2,
     diagonal_preconditioning,
-    fisher_mass_matrix,
-    L_factor,
-    desired_energy_var=1e-3,
-    trust_in_estimate=1.5,
-    num_effective_samples=150,
+    desired_energy_var,
+    adaptation_params=default_adaptation_params,
 ):
     """Adapts the stepsize and L of the MCLMC kernel. Designed for unadjusted MCLMC"""
 
+    trust_in_estimate = adaptation_params.trust_in_estimate
+    fisher_mass_matrix = adaptation_params.fisher_mass_matrix
+    L_factor = adaptation_params.L_factor
+    num_effective_samples = adaptation_params.num_effective_samples
     decay_rate = (num_effective_samples - 1.0) / (num_effective_samples + 1.0)
 
     def predictor(previous_state, params, adaptive_state, rng_key):

@@ -7,6 +7,7 @@ from absl.testing import absltest
 
 import blackjax
 from blackjax.adaptation.mclmc_adaptation import (
+    default_adaptation_params,
     fisher_inverse_mass_matrix,
     make_step_size_search,
 )
@@ -59,11 +60,22 @@ class MCLMCAdaptationTest(absltest.TestCase):
     def test_search_and_fisher_off(self):
         position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
         _, params, steps = tune(
-            position, initial_step_size_search=False, fisher_mass_matrix=False
+            position,
+            adaptation_params=default_adaptation_params._replace(
+                initial_step_size_search=False, fisher_mass_matrix=False
+            ),
         )
         self.assertLessEqual(int(steps), 2000)  # burn-in defaults to num_steps and is used up to rounding
         self.assertGreater(int(steps), 1990)
         self.assertTrue(jnp.all(params.inverse_mass_matrix > 0))
+
+    def test_adaptation_params_override(self):
+        position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
+        _, default, _ = tune(position)
+        _, custom, _ = tune(
+            position, adaptation_params=default_adaptation_params._replace(L_factor=16.0)
+        )
+        np.testing.assert_allclose(custom.L, 2.0 * default.L, rtol=1e-5)  # same seed, only L scaled
 
     def test_burn_in_budget(self):
         position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
@@ -83,7 +95,7 @@ class MCLMCAdaptationTest(absltest.TestCase):
             integrator=blackjax.mcmc.mclmc.isokinetic_mclachlan,
             inverse_mass_matrix=inverse_mass_matrix,
         )
-        search = make_step_size_search(kernel, max_steps=40)
+        search = make_step_size_search(kernel)
         far = blackjax.mcmc.mclmc.init(30.0 * SCALES, logdensity_fn, jax.random.key(2))
         _, far_params, far_steps = search(far, params, jax.random.key(3))
         self.assertGreater(far_params.step_size, 10 * 0.01)  # grew while log-density increased
