@@ -37,16 +37,13 @@ class MCLMCAdaptationTest(absltest.TestCase):
         variances = jnp.array([4.0, 1.0, 0.25])
         grad_squared = 1.0 / jnp.array([2.0, 1.0, 0.5])
         np.testing.assert_allclose(
-            fisher_inverse_mass_matrix(variances, grad_squared, 0.0), variances
-        )
-        np.testing.assert_allclose(
-            fisher_inverse_mass_matrix(variances, grad_squared, 1.0),
+            fisher_inverse_mass_matrix(variances, grad_squared),
             jnp.sqrt(variances / grad_squared),
         )
 
     def test_fisher_mass_matrix_falls_back_on_bad_moments(self):
         variances = jnp.array([4.0, 1.0])
-        result = fisher_inverse_mass_matrix(variances, jnp.array([0.0, jnp.nan]), 1.0)
+        result = fisher_inverse_mass_matrix(variances, jnp.array([0.0, jnp.nan]))
         np.testing.assert_allclose(result, variances)
 
     def test_defaults_recover_scales_and_larger_L(self):
@@ -59,10 +56,10 @@ class MCLMCAdaptationTest(absltest.TestCase):
         self.assertTrue(jnp.isfinite(params.step_size) and params.step_size > 0)
         self.assertGreater(steps, 0)
 
-    def test_original_behaviour_with_options_off(self):
+    def test_search_and_fisher_off(self):
         position = jax.random.normal(jax.random.key(1), (6,)) * SCALES
         _, params, steps = tune(
-            position, initial_step_size_search=False, fisher_weight=0.0, L_factor=None
+            position, initial_step_size_search=False, fisher_mass_matrix=False
         )
         self.assertEqual(int(steps), 2000)  # burn-in defaults to num_steps and is fully used
         self.assertTrue(jnp.all(params.inverse_mass_matrix > 0))

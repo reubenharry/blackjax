@@ -53,7 +53,7 @@ def mclmc_find_L_and_step_size(
     num_burn_in_steps=None,
     initial_step_size_search=True,
     max_search_steps=40,
-    fisher_weight=1.0,
+    fisher_mass_matrix=True,
     L_factor=8.0,
 ):
     """
@@ -96,10 +96,9 @@ def mclmc_find_L_and_step_size(
         set) or after ``max_search_steps`` steps.
     max_search_steps
         Maximum number of steps of the initial step size search.
-    fisher_weight
-        Diagonal inverse mass matrix is ``var^(1 - w) * (var / E[g^2])^(w / 2)``, where
-        ``var`` is the position variance and ``g`` the log-density gradient. ``w = 0``
-        is the position variance (original), ``w = 1`` is ``sqrt(var / E[g^2])``.
+    fisher_mass_matrix
+        Diagonal inverse mass matrix is ``sqrt(var / E[g^2])`` (``var`` the position variance,
+        ``g`` the log-density gradient) if True, the position variance ``var`` if False.
     L_factor
         ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` with the position variances
         ``var`` of the second tuning stage.
@@ -164,7 +163,7 @@ def mclmc_find_L_and_step_size(
         trust_in_estimate=trust_in_estimate,
         num_effective_samples=num_effective_samples,
         diagonal_preconditioning=diagonal_preconditioning,
-        fisher_weight=fisher_weight,
+        fisher_mass_matrix=fisher_mass_matrix,
         L_factor=L_factor,
     )(state, params, num_steps, tune_key)
     total_num_tuning_integrator_steps += num_steps1 + num_steps2
@@ -216,7 +215,7 @@ def make_L_step_size_adaptation(
     frac_tune1,
     frac_tune2,
     diagonal_preconditioning,
-    fisher_weight,
+    fisher_mass_matrix,
     L_factor,
     desired_energy_var=1e-3,
     trust_in_estimate=1.5,
@@ -344,8 +343,10 @@ def make_L_step_size_adaptation(
             L = jnp.sqrt(jnp.sum(variances))
 
             if diagonal_preconditioning:
-                inverse_mass_matrix = fisher_inverse_mass_matrix(
-                    variances, g_squared_average, fisher_weight
+                inverse_mass_matrix = (
+                    fisher_inverse_mass_matrix(variances, g_squared_average)
+                    if fisher_mass_matrix
+                    else variances
                 )
                 params = params._replace(inverse_mass_matrix=inverse_mass_matrix)
                 L = L_factor * jnp.sqrt(jnp.sum(variances / inverse_mass_matrix))
@@ -363,18 +364,11 @@ def make_L_step_size_adaptation(
     return L_step_size_adaptation
 
 
-def fisher_inverse_mass_matrix(variances, grad_squared_average, weight):
-    """Geometric blend of the position variance and the Fisher-based scale ``var / E[g^2]``.
-
-    ``var^(1 - weight) * (var / E[g^2])^(weight / 2)``; falls back to ``var`` where the
-    gradient moment is not usable.
-    """
+def fisher_inverse_mass_matrix(variances, grad_squared_average):
+    """Fisher-based scale ``sqrt(var / E[g^2])``; falls back to ``var`` where the gradient moment is not usable."""
     fisher_scale = variances / grad_squared_average
     usable = jnp.isfinite(fisher_scale) & (fisher_scale > 0) & (variances > 0)
-    blend = jnp.power(variances, 1.0 - weight) * jnp.power(
-        jnp.where(usable, fisher_scale, 1.0), 0.5 * weight
-    )
-    return jnp.where(usable, blend, variances)
+    return jnp.where(usable, jnp.sqrt(jnp.where(usable, fisher_scale, 1.0)), variances)
 
 
 def handle_nans(
