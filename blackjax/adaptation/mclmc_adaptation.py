@@ -19,7 +19,6 @@ import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
 
-from blackjax.diagnostics import effective_sample_size
 from blackjax.util import generate_unit_vector, incremental_value_update, pytree_size
 
 
@@ -46,7 +45,6 @@ def mclmc_find_L_and_step_size(
     rng_key,
     frac_tune1=0.1,
     frac_tune2=0.1,
-    frac_tune3=0.1,
     desired_energy_var=5e-4,
     trust_in_estimate=1.5,
     num_effective_samples=150,
@@ -57,13 +55,9 @@ def mclmc_find_L_and_step_size(
     max_search_steps=40,
     fisher_weight=1.0,
     L_factor=8.0,
-    ess_L_factor=0.4,
 ):
     """
     Finds the optimal value of the parameters for the MCLMC algorithm.
-
-    The defaults include three modifications of the original recipe; setting
-    ``initial_step_size_search=False, fisher_weight=0.0, L_factor=None`` restores it.
 
     Parameters
     ----------
@@ -79,8 +73,6 @@ def mclmc_find_L_and_step_size(
         Relative length of the first stage (step size adaptation).
     frac_tune2
         Relative length of the second stage (mass matrix adaptation).
-    frac_tune3
-        Relative length of the third stage (autocorrelation-based L, if ``L_factor`` is None).
     desired_energy_va
         The desired energy variance for the MCMC algorithm.
     trust_in_estimate
@@ -95,8 +87,8 @@ def mclmc_find_L_and_step_size(
         Maximum number of burn-in (tuning) steps, including the initial step size search.
         Defaults to ``num_steps``. The step size search reserves ``max_search_steps`` of it
         and returns the unused part; the remaining steps are split between the tuning
-        stages in proportion to ``frac_tune1``, ``frac_tune2`` (plus its readjustment third
-        when preconditioning) and ``frac_tune3`` (only used with the autocorrelation-based L).
+        stages in proportion to ``frac_tune1`` and ``frac_tune2`` (plus its readjustment
+        third when preconditioning).
     initial_step_size_search
         Start with a bold-driver search: the step size grows by 1.3 after a step that
         increased the log-density and halves (the step is reverted) after one that did
@@ -109,11 +101,8 @@ def mclmc_find_L_and_step_size(
         ``var`` is the position variance and ``g`` the log-density gradient. ``w = 0``
         is the position variance (original), ``w = 1`` is ``sqrt(var / E[g^2])``.
     L_factor
-        If not None, ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` replaces the
-        autocorrelation-based L of the last tuning stage, which is then skipped.
-        ``None`` keeps the original rule.
-    ess_L_factor
-        Prefactor of the autocorrelation-based L, used only if ``L_factor`` is None.
+        ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` with the position variances
+        ``var`` of the second tuning stage.
 
     Returns
     -------
@@ -145,7 +134,7 @@ def mclmc_find_L_and_step_size(
             jnp.sqrt(dim), jnp.sqrt(dim) * 0.25, inverse_mass_matrix=jnp.ones((dim,))
         )
 
-    part1_key, part2_key, search_key = jax.random.split(rng_key, 3)
+    tune_key, search_key = jax.random.split(rng_key)
     total_num_tuning_integrator_steps = 0
     if num_burn_in_steps is None:
         num_burn_in_steps = num_steps
@@ -158,20 +147,13 @@ def mclmc_find_L_and_step_size(
 
     # split the remaining burn-in over the stages; ``num_steps`` below is the tuning budget
     num_steps = num_burn_in_steps - (max_search_steps if initial_step_size_search else 0)
-    weights = [
-        frac_tune1,
-        frac_tune2 * (1 + diagonal_preconditioning / 3),
-        frac_tune3 if L_factor is None else 0.0,
-    ]
-    weights = [w / sum(weights) for w in weights]
-    frac_tune1 = weights[0]
-    frac_tune2 = weights[1] / (1 + diagonal_preconditioning / 3)
-    frac_tune3 = weights[2]
+    weights = [frac_tune1, frac_tune2 * (1 + diagonal_preconditioning / 3)]
+    frac_tune1 = weights[0] / sum(weights)
+    frac_tune2 = weights[1] / sum(weights) / (1 + diagonal_preconditioning / 3)
     num_steps1, num_steps2 = round(num_steps * frac_tune1), round(
         num_steps * frac_tune2
     )
     num_steps2 += diagonal_preconditioning * (num_steps2 // 3)
-    num_steps3 = round(num_steps * frac_tune3)
 
     state, params = make_L_step_size_adaptation(
         kernel=mclmc_kernel,
@@ -184,14 +166,8 @@ def mclmc_find_L_and_step_size(
         diagonal_preconditioning=diagonal_preconditioning,
         fisher_weight=fisher_weight,
         L_factor=L_factor,
-    )(state, params, num_steps, part1_key)
+    )(state, params, num_steps, tune_key)
     total_num_tuning_integrator_steps += num_steps1 + num_steps2
-
-    if L_factor is None and num_steps3 >= 2:  # at least 2 samples for ESS estimation
-        state, params = make_adaptation_L(
-            mclmc_kernel(params.inverse_mass_matrix), frac=frac_tune3, Lfactor=ess_L_factor
-        )(state, params, num_steps, part2_key)
-        total_num_tuning_integrator_steps += num_steps3
 
     return state, params, total_num_tuning_integrator_steps
 
@@ -240,11 +216,11 @@ def make_L_step_size_adaptation(
     frac_tune1,
     frac_tune2,
     diagonal_preconditioning,
+    fisher_weight,
+    L_factor,
     desired_energy_var=1e-3,
     trust_in_estimate=1.5,
     num_effective_samples=150,
-    fisher_weight=0.0,
-    L_factor=None,
 ):
     """Adapts the stepsize and L of the MCLMC kernel. Designed for unadjusted MCLMC"""
 
@@ -372,9 +348,7 @@ def make_L_step_size_adaptation(
                     variances, g_squared_average, fisher_weight
                 )
                 params = params._replace(inverse_mass_matrix=inverse_mass_matrix)
-                L = jnp.sqrt(dim)
-                if L_factor is not None:
-                    L = L_factor * jnp.sqrt(jnp.sum(variances / inverse_mass_matrix))
+                L = L_factor * jnp.sqrt(jnp.sum(variances / inverse_mass_matrix))
                 params = params._replace(L=L)
 
                 # readjust the stepsize
@@ -401,39 +375,6 @@ def fisher_inverse_mass_matrix(variances, grad_squared_average, weight):
         jnp.where(usable, fisher_scale, 1.0), 0.5 * weight
     )
     return jnp.where(usable, blend, variances)
-
-
-def make_adaptation_L(kernel, frac, Lfactor):
-    """determine L by the autocorrelations (around 10 effective samples are needed for this to be accurate)"""
-
-    def adaptation_L(state, params, num_steps, key):
-        num_steps_3 = round(num_steps * frac)
-        adaptation_L_keys = jax.random.split(key, num_steps_3)
-
-        def step(state, key):
-            next_state, _ = kernel(
-                rng_key=key,
-                state=state,
-                L=params.L,
-                step_size=params.step_size,
-            )
-
-            return next_state, next_state.position
-
-        state, samples = jax.lax.scan(
-            f=step,
-            init=state,
-            xs=adaptation_L_keys,
-        )
-
-        flat_samples = jax.vmap(lambda x: ravel_pytree(x)[0])(samples)
-        ess = effective_sample_size(flat_samples[None, ...])
-
-        return state, params._replace(
-            L=Lfactor * params.step_size * jnp.mean(num_steps_3 / ess)
-        )
-
-    return adaptation_L
 
 
 def handle_nans(
