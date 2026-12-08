@@ -125,10 +125,12 @@ class LinearRegressionTest(chex.TestCase):
             _,
         ) = blackjax.mclmc_find_L_and_step_size(
             mclmc_kernel=kernel,
-            num_steps=num_steps,
+            num_samples=num_steps,
             state=initial_state,
             rng_key=tune_key,
-            diagonal_preconditioning=diagonal_preconditioning,
+            L_adaptation_params=blackjax.adaptation.mclmc_adaptation.default_L_adaptation_params._replace(
+                diagonal_preconditioning=diagonal_preconditioning
+            ),
         )
 
         sampling_alg = blackjax.mclmc(
@@ -514,10 +516,9 @@ class LinearRegressionTest(chex.TestCase):
 
             (_, blackjax_mclmc_sampler_params, _) = blackjax.mclmc_find_L_and_step_size(
                 mclmc_kernel=kernel,
-                num_steps=num_steps,
+                num_samples=num_steps,
                 state=initial_state,
                 rng_key=tune_key,
-                diagonal_preconditioning=True,
             )
 
             return blackjax_mclmc_sampler_params.inverse_mass_matrix

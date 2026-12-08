@@ -13,6 +13,7 @@
 # limitations under the License.
 """Algorithms to adapt the MCLMC kernel parameters, namely step size and L."""
 
+import math
 from typing import Any, NamedTuple, Optional
 
 import jax
@@ -38,103 +39,136 @@ class MCLMCAdaptationState(NamedTuple):
     inverse_mass_matrix: float
 
 
-class AdaptationParams(NamedTuple):
-    """Settings of the MCLMC tuning; override with ``default_adaptation_params._replace(...)``.
+class AggressiveBurnInParams(NamedTuple):
+    """Bold-driver search that moves the chain to the typical set (its own step budget).
 
-    frac_tune1
-        Relative length of the first stage (step size adaptation).
-    frac_tune2
-        Relative length of the second stage (mass matrix adaptation).
-    trust_in_estimate
-        The trust in the estimate of optimal stepsize.
-    num_effective_samples
-        Averaging window of the step size estimator.
-    fisher_mass_matrix
-        Diagonal inverse mass matrix is ``sqrt(var / E[g^2])`` (``var`` the position variance,
-        ``g`` the log-density gradient) if True, the position variance ``var`` if False.
-    L_factor
-        ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))`` with the position variances
-        ``var`` of the second tuning stage.
-    initial_step_size_search
-        Start with a bold-driver search: the step size is multiplied by ``grow`` after a
-        step that increased the log-density, and by ``shrink`` (the step is reverted) after
-        one that did not.
-    max_search_steps
-        Maximum number of steps of the initial step size search.
+    The step size is multiplied by ``grow`` after a step that increased the log-density, and
+    by ``shrink`` (the step is reverted) after one that did not.
+
+    maxiter
+        Maximum number of steps; 0 skips the search. These steps are not part of the adaptation budget.
     min_steps
         The search does not stop before this many steps.
     grow, shrink
-        Step size factors of the search after an improving / non-improving step.
+        Step size factors after an improving / non-improving step.
     decay
-        Smoothing of the running failure rate of the search.
+        Smoothing of the running failure rate.
     fail_level
         The search stops once the running failure rate exceeds this (the chain reached the
         typical set) and ``min_steps`` are done.
-    step_size_init, L_init, inverse_mass_matrix_init
-        Starting values of the tuning. ``None`` means ``0.25 * sqrt(dim)``, ``sqrt(dim)`` and
-        the identity. L and the mass matrix are overwritten by the second tuning stage.
     """
 
-    frac_tune1: float = 0.1
-    frac_tune2: float = 0.1
-    trust_in_estimate: float = 1.5
-    num_effective_samples: int = 150
-    fisher_mass_matrix: bool = True
-    L_factor: float = 8.0
-    initial_step_size_search: bool = True
-    max_search_steps: int = 40
+    maxiter: int = 40
     min_steps: int = 8
     grow: float = 1.3
     shrink: float = 0.5
     decay: float = 0.7
     fail_level: float = 0.45
+
+
+class StepsizeAdaptationParams(NamedTuple):
+    """Step size adaptation through the energy error variance per dimension (EEVPD).
+
+    fraction_of_adaptation
+        Fraction of ``num_adaptation_samples`` spent in the first stage, where only the step size adapts.
+    desired_energy_var
+        Target energy error variance per dimension.
+    trust_in_estimate
+        The trust in the estimate of optimal stepsize.
+    num_effective_samples
+        Averaging window (in steps) of the step size estimator.
+    steps_per_sample
+        ``L / step_size`` while the step size adapts; also converts samples to steps,
+        ``steps = ceil(num_adaptation_samples * fraction_of_adaptation * steps_per_sample)``.
+    step_size_init
+        Initial step size; ``None`` means ``0.25 * sqrt(dim)``.
+    """
+
+    fraction_of_adaptation: float = 3.0 / 7.0
+    desired_energy_var: float = 5e-4
+    trust_in_estimate: float = 1.5
+    num_effective_samples: int = 150
+    steps_per_sample: float = 5.0
     step_size_init: Optional[float] = None
-    L_init: Optional[float] = None
+
+
+class LAdaptationParams(NamedTuple):
+    """Mass matrix and L from the second-stage moments of the position and the gradient.
+
+    fraction_of_adaptation
+        Fraction of ``num_adaptation_samples`` of the second stage, where the step size keeps
+        adapting while the moments are collected. What is left of the adaptation
+        (``1 - stepsize fraction - this``) readjusts the step size to the new mass matrix.
+    L_factor
+        ``L = L_factor * sqrt(sum(var / inverse_mass_matrix))``, with the position variances ``var``.
+    max_L_over_step_size
+        Upper bound of ``L / step_size`` (as in the NUTS tree depth limit).
+    diagonal_preconditioning
+        Whether to adapt a diagonal mass matrix (and readjust the step size afterwards).
+    fisher_mass_matrix
+        Diagonal inverse mass matrix is ``sqrt(var / E[g^2])`` (``g`` the log-density gradient)
+        if True, the position variance ``var`` if False.
+    inverse_mass_matrix_init
+        Initial inverse mass matrix; ``None`` means the identity.
+    """
+
+    fraction_of_adaptation: float = 3.0 / 7.0
+    L_factor: float = 8.0
+    max_L_over_step_size: float = 1024.0
+    diagonal_preconditioning: bool = True
+    fisher_mass_matrix: bool = True
     inverse_mass_matrix_init: Optional[Any] = None
 
 
-default_adaptation_params = AdaptationParams()
+default_aggressive_burn_in_params = AggressiveBurnInParams()
+default_stepsize_adaptation_params = StepsizeAdaptationParams()
+default_L_adaptation_params = LAdaptationParams()
+
+
+def _num_steps(num_adaptation_samples, fraction, steps_per_sample):
+    """Number of steps of an adaptation stage (rounded up; the rounding guards float noise)."""
+    return math.ceil(round(num_adaptation_samples * fraction * steps_per_sample, 9))
 
 
 def mclmc_find_L_and_step_size(
     mclmc_kernel,
-    num_steps,
     state,
     rng_key,
-    desired_energy_var=5e-4,
-    diagonal_preconditioning=True,
-    num_burn_in_steps=None,
-    adaptation_params=default_adaptation_params,
+    num_samples,
+    num_adaptation_samples=None,
+    aggressive_burn_in_params=default_aggressive_burn_in_params,
+    stepsize_adaptation_params=default_stepsize_adaptation_params,
+    L_adaptation_params=default_L_adaptation_params,
 ):
     """
-    Finds the optimal value of the parameters for the MCLMC algorithm.
+    Finds the step size, L and the diagonal mass matrix of the MCLMC algorithm.
+
+    The tuning has four phases. (1) An aggressive burn-in with its own budget of at most
+    ``maxiter`` steps. (2) Step size adaptation. (3) A stage in which the step size keeps adapting
+    while the moments for the mass matrix and L are collected; they are evaluated at its end.
+    (4) A readjustment of the step size to the new mass matrix. During (1)-(3) ``L = steps_per_sample * step_size``.
+    The budgets of (2)-(4) are fractions of ``num_adaptation_samples``, converted to steps with
+    ``steps_per_sample``.
 
     Parameters
     ----------
     mclmc_kernel
         The kernel function used for the MCMC algorithm.
-    num_steps
-        The number of sampling steps that will subsequently be run, after tuning.
     state
         The initial state of the MCMC algorithm.
     rng_key
         The random number generator key.
-    desired_energy_var
-        The desired energy variance for the MCMC algorithm.
-    diagonal_preconditioning
-        Whether to do diagonal preconditioning (i.e. a mass matrix)
-    num_burn_in_steps
-        Maximum number of burn-in (tuning) steps, including the initial step size search.
-        Defaults to ``num_steps``. The step size search reserves ``max_search_steps`` of it
-        and returns the unused part; the remaining steps are split between the tuning
-        stages in proportion to ``frac_tune1`` and ``frac_tune2`` (plus its readjustment
-        third when preconditioning).
-    adaptation_params
-        An :class:`AdaptationParams`, e.g. ``default_adaptation_params._replace(L_factor=10.0)``.
+    num_samples
+        The number of samples that will subsequently be drawn, after tuning.
+    num_adaptation_samples
+        The adaptation budget in samples. Defaults to ``num_samples``.
+    aggressive_burn_in_params, stepsize_adaptation_params, L_adaptation_params
+        Named tuples with the settings of the phases, e.g.
+        ``default_L_adaptation_params._replace(L_factor=10.0)``.
 
     Returns
     -------
-    A tuple containing the final state of the MCMC algorithm and the final hyperparameters.
+    The final state, the tuned :class:`MCLMCAdaptationState` and the number of tuning steps taken.
 
     Example
     -------
@@ -148,62 +182,59 @@ def mclmc_find_L_and_step_size(
         (
             blackjax_state_after_tuning,
             blackjax_mclmc_sampler_params,
+            num_tuning_steps,
         ) = blackjax.mclmc_find_L_and_step_size(
             mclmc_kernel=kernel,
-            num_steps=num_steps,  # sampling steps; burn-in defaults to the same number
             state=initial_state,
             rng_key=tune_key,
-            diagonal_preconditioning=preconditioning,
+            num_samples=num_samples,
         )
     """
-    dim = pytree_size(state.position)
-    ap = adaptation_params
-    params = MCLMCAdaptationState(
-        jnp.sqrt(dim) if ap.L_init is None else ap.L_init,
-        0.25 * jnp.sqrt(dim) if ap.step_size_init is None else ap.step_size_init,
-        jnp.ones((dim,)) if ap.inverse_mass_matrix_init is None else ap.inverse_mass_matrix_init,
-    )
-
-    tune_key, search_key = jax.random.split(rng_key)
-    total_num_tuning_integrator_steps = 0
-    if num_burn_in_steps is None:
-        num_burn_in_steps = num_steps
-
-    if ap.initial_step_size_search:
-        state, params, num_search_steps = make_step_size_search(mclmc_kernel, ap)(
-            state, params, search_key
+    step_params, L_params = stepsize_adaptation_params, L_adaptation_params
+    frac_stepsize, frac_L = step_params.fraction_of_adaptation, L_params.fraction_of_adaptation
+    if not (frac_stepsize > 0 and frac_L > 0 and frac_stepsize + frac_L < 1):
+        raise ValueError(
+            "fractions of adaptation must be positive and sum to less than 1 (the rest readjusts "
+            f"the step size), got {frac_stepsize} and {frac_L}"
         )
-        total_num_tuning_integrator_steps += num_search_steps
-
-    # split the remaining burn-in over the stages; ``num_steps`` below is the tuning budget
-    num_steps = num_burn_in_steps - (ap.max_search_steps if ap.initial_step_size_search else 0)
-    weights = [ap.frac_tune1, ap.frac_tune2 * (1 + diagonal_preconditioning / 3)]
-    frac_tune1 = weights[0] / sum(weights)
-    frac_tune2 = weights[1] / sum(weights) / (1 + diagonal_preconditioning / 3)
-    num_steps1, num_steps2 = round(num_steps * frac_tune1), round(
-        num_steps * frac_tune2
+    if num_adaptation_samples is None:
+        num_adaptation_samples = num_samples
+    steps_per_sample = step_params.steps_per_sample
+    num_steps = tuple(
+        _num_steps(num_adaptation_samples, fraction, steps_per_sample)
+        for fraction in (frac_stepsize, frac_L, 1.0 - frac_stepsize - frac_L)
     )
-    num_steps2 += diagonal_preconditioning * (num_steps2 // 3)
+    if not L_params.diagonal_preconditioning:
+        num_steps = num_steps[:2] + (0,)
+
+    dim = pytree_size(state.position)
+    step_size = 0.25 * jnp.sqrt(dim) if step_params.step_size_init is None else step_params.step_size_init
+    inverse_mass_matrix = (
+        jnp.ones((dim,)) if L_params.inverse_mass_matrix_init is None else L_params.inverse_mass_matrix_init
+    )
+    params = MCLMCAdaptationState(steps_per_sample * step_size, step_size, inverse_mass_matrix)
+
+    burn_in_key, adaptation_key = jax.random.split(rng_key)
+    total_num_tuning_integrator_steps = 0
+    if aggressive_burn_in_params.maxiter > 0:
+        state, params, num_burn_in_steps = make_step_size_search(
+            mclmc_kernel, steps_per_sample, aggressive_burn_in_params
+        )(state, params, burn_in_key)
+        total_num_tuning_integrator_steps += num_burn_in_steps
 
     state, params = make_L_step_size_adaptation(
-        kernel=mclmc_kernel,
-        dim=dim,
-        frac_tune1=frac_tune1,
-        frac_tune2=frac_tune2,
-        desired_energy_var=desired_energy_var,
-        diagonal_preconditioning=diagonal_preconditioning,
-        adaptation_params=ap,
-    )(state, params, num_steps, tune_key)
-    total_num_tuning_integrator_steps += num_steps1 + num_steps2
+        mclmc_kernel, dim, step_params, L_params
+    )(state, params, num_steps, adaptation_key)
+    total_num_tuning_integrator_steps += sum(num_steps)
 
     return state, params, total_num_tuning_integrator_steps
 
 
-def make_step_size_search(kernel, adaptation_params=default_adaptation_params):
+def make_step_size_search(kernel, steps_per_sample, aggressive_burn_in_params=default_aggressive_burn_in_params):
     """Bold-driver step size search, stopped once the log-density rarely increases."""
-    max_steps, min_steps = adaptation_params.max_search_steps, adaptation_params.min_steps
-    grow, shrink = adaptation_params.grow, adaptation_params.shrink
-    decay, fail_level = adaptation_params.decay, adaptation_params.fail_level
+    max_steps, min_steps = aggressive_burn_in_params.maxiter, aggressive_burn_in_params.min_steps
+    grow, shrink = aggressive_burn_in_params.grow, aggressive_burn_in_params.shrink
+    decay, fail_level = aggressive_burn_in_params.decay, aggressive_burn_in_params.fail_level
 
     def search(state, params, rng_key):
         def cond(carry):
@@ -214,7 +245,7 @@ def make_step_size_search(kernel, adaptation_params=default_adaptation_params):
             n, state, step_size, fail, key = carry
             key, step_key = jax.random.split(key)
             next_state, _ = kernel(params.inverse_mass_matrix)(
-                rng_key=step_key, state=state, L=params.L, step_size=step_size
+                rng_key=step_key, state=state, L=steps_per_sample * step_size, step_size=step_size
             )
             finite = (
                 jnp.isfinite(next_state.logdensity)
@@ -233,7 +264,7 @@ def make_step_size_search(kernel, adaptation_params=default_adaptation_params):
         n, state, step_size, _, _ = jax.lax.while_loop(
             cond, body, (0, state, params.step_size, 0.0, rng_key)
         )
-        return state, params._replace(step_size=step_size), n
+        return state, params._replace(step_size=step_size, L=steps_per_sample * step_size), n
 
     return search
 
@@ -241,155 +272,149 @@ def make_step_size_search(kernel, adaptation_params=default_adaptation_params):
 def make_L_step_size_adaptation(
     kernel,
     dim,
-    frac_tune1,
-    frac_tune2,
-    diagonal_preconditioning,
-    desired_energy_var,
-    adaptation_params=default_adaptation_params,
+    stepsize_adaptation_params=default_stepsize_adaptation_params,
+    L_adaptation_params=default_L_adaptation_params,
 ):
-    """Adapts the stepsize and L of the MCLMC kernel. Designed for unadjusted MCLMC"""
+    """Adapts the stepsize, then the mass matrix and L of the MCLMC kernel. Designed for unadjusted MCLMC"""
 
-    trust_in_estimate = adaptation_params.trust_in_estimate
-    fisher_mass_matrix = adaptation_params.fisher_mass_matrix
-    L_factor = adaptation_params.L_factor
-    num_effective_samples = adaptation_params.num_effective_samples
+    desired_energy_var = stepsize_adaptation_params.desired_energy_var
+    trust_in_estimate = stepsize_adaptation_params.trust_in_estimate
+    steps_per_sample = stepsize_adaptation_params.steps_per_sample
+    num_effective_samples = stepsize_adaptation_params.num_effective_samples
     decay_rate = (num_effective_samples - 1.0) / (num_effective_samples + 1.0)
+    L_factor = L_adaptation_params.L_factor
+    max_L_over_step_size = L_adaptation_params.max_L_over_step_size
 
-    def predictor(previous_state, params, adaptive_state, rng_key):
-        """does one step with the dynamics and updates the prediction for the optimal stepsize
-        Designed for the unadjusted MCHMC"""
+    def make_run_steps(tie_L):
+        """Scan of adaptation steps; with ``tie_L``, ``L = steps_per_sample * step_size`` throughout."""
 
-        time, x_average, step_size_max = adaptive_state
+        def predictor(previous_state, params, adaptive_state, rng_key):
+            """does one step with the dynamics and updates the prediction for the optimal stepsize
+            Designed for the unadjusted MCHMC"""
 
-        rng_key, nan_key = jax.random.split(rng_key)
+            time, x_average, step_size_max = adaptive_state
 
-        # dynamics
-        next_state, info = kernel(params.inverse_mass_matrix)(
-            rng_key=rng_key,
-            state=previous_state,
-            L=params.L,
-            step_size=params.step_size,
-        )
+            rng_key, nan_key = jax.random.split(rng_key)
 
-        # step updating
-        success, state, step_size_max, energy_change = handle_nans(
-            previous_state,
-            next_state,
-            params.step_size,
-            step_size_max,
-            info.energy_change,
-            nan_key,
-        )
+            # dynamics
+            next_state, info = kernel(params.inverse_mass_matrix)(
+                rng_key=rng_key,
+                state=previous_state,
+                L=params.L,
+                step_size=params.step_size,
+            )
 
-        # Warning: var = 0 if there were nans, but we will give it a very small weight
-        xi = (
-            jnp.square(energy_change) / (dim * desired_energy_var)
-        ) + 1e-8  # 1e-8 is added to avoid divergences in log xi
-        xi = jnp.minimum(xi, 1e30)  # an overflowing xi would poison the running averages with nan
-        weight = jnp.exp(
-            -0.5 * jnp.square(jnp.log(xi) / (6.0 * trust_in_estimate))
-        )  # the weight reduces the impact of stepsizes which are much larger on much smaller than the desired one.
+            # step updating
+            success, state, step_size_max, energy_change = handle_nans(
+                previous_state,
+                next_state,
+                params.step_size,
+                step_size_max,
+                info.energy_change,
+                nan_key,
+            )
 
-        x_average = decay_rate * x_average + weight * (
-            xi / jnp.power(params.step_size, 6.0)
-        )
-        time = decay_rate * time + weight
-        step_size = jnp.power(
-            x_average / time, -1.0 / 6.0
-        )  # We use the Var[E] = O(eps^6) relation here.
-        step_size = (step_size < step_size_max) * step_size + (
-            step_size > step_size_max
-        ) * step_size_max  # if the proposed stepsize is above the stepsize where we have seen divergences
-        step_size = jnp.where(
-            jnp.isfinite(step_size) & (step_size > 0), step_size, 0.5 * params.step_size
-        )  # guard against under/overflow after huge energy errors
-        params_new = params._replace(step_size=step_size)
+            # Warning: var = 0 if there were nans, but we will give it a very small weight
+            xi = (
+                jnp.square(energy_change) / (dim * desired_energy_var)
+            ) + 1e-8  # 1e-8 is added to avoid divergences in log xi
+            xi = jnp.minimum(xi, 1e30)  # an overflowing xi would poison the running averages with nan
+            weight = jnp.exp(
+                -0.5 * jnp.square(jnp.log(xi) / (6.0 * trust_in_estimate))
+            )  # the weight reduces the impact of stepsizes which are much larger on much smaller than the desired one.
 
-        adaptive_state = (time, x_average, step_size_max)
+            x_average = decay_rate * x_average + weight * (
+                xi / jnp.power(params.step_size, 6.0)
+            )
+            time = decay_rate * time + weight
+            step_size = jnp.power(
+                x_average / time, -1.0 / 6.0
+            )  # We use the Var[E] = O(eps^6) relation here.
+            step_size = (step_size < step_size_max) * step_size + (
+                step_size > step_size_max
+            ) * step_size_max  # if the proposed stepsize is above the stepsize where we have seen divergences
+            step_size = jnp.where(
+                jnp.isfinite(step_size) & (step_size > 0), step_size, 0.5 * params.step_size
+            )  # guard against under/overflow after huge energy errors
+            params_new = params._replace(step_size=step_size)
+            if tie_L:
+                params_new = params_new._replace(L=steps_per_sample * step_size)
 
-        return state, params_new, adaptive_state, success
+            adaptive_state = (time, x_average, step_size_max)
 
-    def step(iteration_state, weight_and_key):
-        """does one step of the dynamics and updates the estimate of the posterior size and optimal stepsize"""
+            return state, params_new, adaptive_state, success
 
-        mask, rng_key = weight_and_key
-        state, params, adaptive_state, streaming_avg = iteration_state
+        def step(iteration_state, weight_and_key):
+            """does one step of the dynamics and updates the estimate of the posterior size and optimal stepsize"""
 
-        state, params, adaptive_state, success = predictor(
-            state, params, adaptive_state, rng_key
-        )
+            mask, rng_key = weight_and_key
+            state, params, adaptive_state, streaming_avg = iteration_state
 
-        x = ravel_pytree(state.position)[0]
-        g = ravel_pytree(state.logdensity_grad)[0]
-        # update the running average of x, x^2, g^2
-        streaming_avg = incremental_value_update(
-            expectation=jnp.array([x, jnp.square(x), jnp.square(g)]),
-            incremental_val=streaming_avg,
-            weight=mask * success * params.step_size,
-        )
+            state, params, adaptive_state, success = predictor(
+                state, params, adaptive_state, rng_key
+            )
 
-        return (state, params, adaptive_state, streaming_avg), None
+            x = ravel_pytree(state.position)[0]
+            g = ravel_pytree(state.logdensity_grad)[0]
+            # update the running average of x, x^2, g^2
+            streaming_avg = incremental_value_update(
+                expectation=jnp.array([x, jnp.square(x), jnp.square(g)]),
+                incremental_val=streaming_avg,
+                weight=mask * success * params.step_size,
+            )
 
-    run_steps = lambda xs, state, params: jax.lax.scan(
-        step,
-        init=(
-            state,
-            params,
-            (0.0, 0.0, jnp.inf),
-            (0.0, jnp.zeros((3, dim))),
-        ),
-        xs=xs,
-    )[0]
+            return (state, params, adaptive_state, streaming_avg), None
+
+        return lambda xs, state, params: jax.lax.scan(
+            step,
+            init=(
+                state,
+                params,
+                (0.0, 0.0, jnp.inf),
+                (0.0, jnp.zeros((3, dim))),
+            ),
+            xs=xs,
+        )[0]
+
+    run_steps_tied, run_steps_fixed_L = make_run_steps(True), make_run_steps(False)
 
     def L_step_size_adaptation(state, params, num_steps, rng_key):
-        num_steps1, num_steps2 = round(num_steps * frac_tune1), round(
-            num_steps * frac_tune2
+        num_steps_stepsize, num_steps_L, num_steps_readjust = num_steps
+
+        keys = jax.random.split(rng_key, num_steps_stepsize + num_steps_L + 1)
+        keys, final_key = keys[:-1], keys[-1]
+
+        # the moments are collected in the second stage only
+        mask = jnp.concatenate((jnp.zeros(num_steps_stepsize), jnp.ones(num_steps_L)))
+        state, params, _, (_, average) = run_steps_tied(
+            xs=(mask, keys), state=state, params=params
         )
 
-        L_step_size_adaptation_keys = jax.random.split(
-            rng_key, num_steps1 + num_steps2 + 1
-        )
-        L_step_size_adaptation_keys, final_key = (
-            L_step_size_adaptation_keys[:-1],
-            L_step_size_adaptation_keys[-1],
-        )
-
-        # we use the last num_steps2 to compute the diagonal preconditioner
-        mask = jnp.concatenate((jnp.zeros(num_steps1), jnp.ones(num_steps2)))
-
-        # run the steps
-        state, params, _, (_, average) = run_steps(
-            xs=(mask, L_step_size_adaptation_keys), state=state, params=params
-        )
-
-        L = params.L
-        # determine L
-        inverse_mass_matrix = params.inverse_mass_matrix
-        if num_steps2 > 1:
+        if num_steps_L > 1:
             x_average, x_squared_average, g_squared_average = average
             variances = x_squared_average - jnp.square(x_average)
             usable = jnp.isfinite(variances) & (variances > 0)
-            variances = jnp.where(usable, variances, inverse_mass_matrix)  # keep the previous scale
-            L = jnp.sqrt(jnp.sum(variances))
+            variances = jnp.where(usable, variances, params.inverse_mass_matrix)  # keep the previous scale
 
-            if diagonal_preconditioning:
+            if L_adaptation_params.diagonal_preconditioning:
                 inverse_mass_matrix = (
                     fisher_inverse_mass_matrix(variances, g_squared_average)
-                    if fisher_mass_matrix
+                    if L_adaptation_params.fisher_mass_matrix
                     else variances
                 )
                 params = params._replace(inverse_mass_matrix=inverse_mass_matrix)
-                L = L_factor * jnp.sqrt(jnp.sum(variances / inverse_mass_matrix))
-                params = params._replace(L=L)
 
-                # readjust the stepsize
-                steps = round(num_steps2 / 3)  # we do some small number of steps
-                keys = jax.random.split(final_key, steps)
-                state, params, _, (_, average) = run_steps(
-                    xs=(jnp.ones(steps), keys), state=state, params=params
+            L = L_factor * jnp.sqrt(jnp.sum(variances / params.inverse_mass_matrix))
+            params = params._replace(L=L)
+
+            if num_steps_readjust > 0:
+                keys = jax.random.split(final_key, num_steps_readjust)
+                state, params, _, _ = run_steps_fixed_L(
+                    xs=(jnp.ones(num_steps_readjust), keys), state=state, params=params
                 )
+            params = params._replace(L=jnp.minimum(params.L, max_L_over_step_size * params.step_size))
 
-        return state, MCLMCAdaptationState(L, params.step_size, inverse_mass_matrix)
+        return state, MCLMCAdaptationState(params.L, params.step_size, params.inverse_mass_matrix)
 
     return L_step_size_adaptation
 
